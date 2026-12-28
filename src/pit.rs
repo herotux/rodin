@@ -73,6 +73,11 @@ impl PitData {
         }
         let num_entries = usize::try_from(read_le32(&mut cursor)?)
             .map_err(|_| "Invalid negative PIT entry count".to_string())?;
+        // Extra header fields (matches Thor)
+        let _unknown = read_ascii_string(&mut cursor, 8)?;
+        let _project = read_ascii_string(&mut cursor, 8)?;
+        let _reserved = read_le32(&mut cursor)?;
+
         const PIT_ENTRY_BYTES: usize = 132;
         let remaining = buf.len().saturating_sub(cursor.position() as usize);
         if num_entries > remaining / PIT_ENTRY_BYTES {
@@ -81,10 +86,6 @@ impl PitData {
                 num_entries, remaining
             ));
         }
-        // Extra header fields (matches Thor)
-        let _unknown = read_ascii_string(&mut cursor, 8)?;
-        let _project = read_ascii_string(&mut cursor, 8)?;
-        let _reserved = read_le32(&mut cursor)?;
         let mut entries = Vec::with_capacity(num_entries);
         for _ in 0..num_entries {
             let entry = PitEntry {
