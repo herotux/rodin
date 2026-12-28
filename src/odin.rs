@@ -525,7 +525,7 @@ impl Odin {
         println!("\n  {:<20} {:<15} {:>10} {:>10}", "Partition", "Filename", "Size", "Blocks");
         println!("  {}", "-".repeat(65));
         for entry in &pit.entries {
-            let size = (entry.block_size as u64) * (entry.block_count as u64);
+            let size = entry.partition_size_bytes().map(|value| value.to_string()).unwrap_or_else(|| "unsupported".to_string());
             println!(
                 "  {:<20} {:<15} {:>10} {:>10}",
                 entry.partition,
@@ -777,7 +777,7 @@ impl Odin {
         let total = if decompress_lz4 && filename.ends_with(".lz4") {
             // For lz4, we need to know the decompressed size
             // Use the PIT entry's expected size
-            (entry.block_size as u64) * (entry.block_count as u64)
+            entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?
         } else {
             file_size
         };
@@ -828,7 +828,7 @@ impl Odin {
             let (stream_data, total) = if decompress_lz4 && name.ends_with(".lz4") {
                 let decompressed = lz4_flex::block::decompress(data, data.len())
                     .map_err(|e| format!("LZ4 decompress {}: {}", name, e))?;
-                (decompressed, (entry.block_size as u64) * (entry.block_count as u64))
+                (decompressed, entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?)
             } else {
                 (data.clone(), data.len() as u64)
             };
@@ -886,7 +886,7 @@ impl Odin {
             let (stream_data, total) = if decompress_lz4 && name.ends_with(".lz4") {
                 let decompressed = lz4_flex::block::decompress(data, data.len())
                     .map_err(|e| format!("LZ4 decompress {}: {}", name, e))?;
-                (decompressed, (entry.block_size as u64) * (entry.block_count as u64))
+                (decompressed, entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?)
             } else {
                 (data.clone(), data.len() as u64)
             };
