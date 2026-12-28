@@ -934,7 +934,7 @@ mod firmware_preflight_tests {
     }
 
     #[test]
-    fn tar_preflight_stages_payload_before_flash_and_normalizes_lz4_name() {
+    fn tar_preflight_stages_payload_before_flash() {
         let pit = PitData {
             entries: vec![test_entry("boot.img", 16)],
         };
@@ -946,6 +946,30 @@ mod firmware_preflight_tests {
         let mut bytes = Vec::new();
         staged.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"firmware");
+    }
+
+    #[test]
+    fn tar_preflight_decompresses_lz4_and_matches_pit_filename_without_suffix() {
+        use lz4_flex::frame::{BlockMode, FrameEncoder, FrameInfo};
+        let original = b"firmware image bytes";
+        let info = FrameInfo::new()
+            .content_size(Some(original.len() as u64))
+            .block_mode(BlockMode::Independent);
+        let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+        encoder.write_all(original).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let pit = PitData {
+            entries: vec![test_entry("boot.img", 16)],
+        };
+        let archive = make_tar(&[("boot.img.lz4", &compressed)]);
+        let prepared = prepare_tar_payloads(Cursor::new(archive), &pit, true).unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].1.len(), original.len() as u64);
+        let mut staged = prepared[0].1.open().unwrap();
+        let mut bytes = Vec::new();
+        staged.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, original);
     }
 
     #[test]
