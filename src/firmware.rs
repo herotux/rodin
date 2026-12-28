@@ -163,6 +163,38 @@ fn read_lz4_frame_header<R: Read>(reader: &mut R) -> Result<([u8; LZ4_FRAME_HEAD
     Ok((header, content_size))
 }
 
+struct TailReader<R> {
+    inner: R,
+    tail: [u8; 8],
+    len: usize,
+}
+
+impl<R> TailReader<R> {
+    fn new(inner: R) -> Self {
+        Self { inner, tail: [0; 8], len: 0 }
+    }
+
+    fn tail(&self) -> &[u8] {
+        &self.tail[..self.len]
+    }
+}
+
+impl<R: Read> Read for TailReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buffer)?;
+        for byte in &buffer[..count] {
+            if self.len < self.tail.len() {
+                self.tail[self.len] = *byte;
+                self.len += 1;
+            } else {
+                self.tail.copy_within(1.., 0);
+                self.tail[7] = *byte;
+            }
+        }
+        Ok(count)
+    }
+}
+
 fn decompress_frame_to<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
@@ -175,14 +207,32 @@ fn decompress_frame_to<R: Read, W: Write>(
         ));
     }
 
-    let chained = Cursor::new(header).chain(reader);
+    let tracked = TailReader::new(reader);
+    let chained = Cursor::new(header).chain(tracked);
     let mut decoder = lz4_flex::frame::FrameDecoder::new(chained);
     let actual_size = copy_bounded(&mut decoder, writer, max_output_bytes)?;
+    let (header_cursor, tracked) = decoder.into_inner().into_inner();
+    drop(header_cursor);
+
     if actual_size != advertised_size {
         return Err(format!(
             "LZ4 content-size mismatch: header advertises {advertised_size} bytes, decoded {actual_size} bytes"
         ));
     }
+
+    // lz4_flex 0.11 treats an unexpected EOF while reading the 4-byte block
+    // header as stream EOF. Explicitly require the frame end marker so a
+    // truncated frame cannot pass merely because its decoded byte count matches.
+    let trailer_len = if header[4] & 0x04 != 0 { 8 } else { 4 };
+    let tail = tracked.tail();
+    if tail.len() < trailer_len {
+        return Err("truncated LZ4 frame: missing end marker".to_string());
+    }
+    let marker_start = tail.len() - trailer_len;
+    if tail[marker_start..marker_start + 4] != [0, 0, 0, 0] {
+        return Err("invalid or missing LZ4 frame end marker".to_string());
+    }
+
     Ok(actual_size)
 }
 
