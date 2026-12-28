@@ -273,7 +273,7 @@ pub fn verify_tar_md5<R: Read + Seek>(reader: &mut R) -> Result<u64, String> {
         .rposition(|byte| *byte == 0)
         .ok_or_else(|| "tar.md5 footer is missing its NUL separator".to_string())?;
     let footer = &tail[separator + 1..];
-    if footer.len() < 32 || !footer[..32].iter().all(u8::is_ascii_hexdigit) {
+    if footer.len() < 32 || !footer[..32].iter().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("tar.md5 footer must begin with 32 ASCII hexadecimal characters".to_string());
     }
     if !footer.is_ascii() {
@@ -316,7 +316,7 @@ pub fn verify_tar_md5<R: Read + Seek>(reader: &mut R) -> Result<u64, String> {
     }
 
     let actual = hasher.result();
-    if actual.as_slice() != expected {
+    if actual.as_slice() != expected.as_slice() {
         return Err(format!(
             "tar.md5 checksum mismatch: expected {}, got {}",
             hex_lower(&expected),
