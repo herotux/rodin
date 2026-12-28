@@ -2,6 +2,7 @@
 //!
 //! Based on Thor (C#) and odin4 (C) implementations.
 
+mod firmware;
 mod ioctl;
 mod odin;
 mod pit;
