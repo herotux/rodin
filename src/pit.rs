@@ -183,6 +183,27 @@ mod tests {
     }
 
     #[test]
+    fn parser_rejects_entry_count_larger_than_available_data() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x12349876i32.to_le_bytes());
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&[0u8; 8]);
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        let error = PitData::parse(&bytes).unwrap_err();
+        assert!(error.contains("exceeds available data"));
+    }
+
+    #[test]
+    fn filename_and_partition_lookups_are_case_insensitive() {
+        let pit = PitData {
+            entries: vec![entry(DEVICE_TYPE_MMC, 0, 1)],
+        };
+        assert!(pit.find_by_filename("TEST.IMG").is_some());
+        assert!(pit.find_by_partition("test").is_some());
+    }
+
+    #[test]
     fn negative_pit_sizes_are_rejected() {
         let item = entry(DEVICE_TYPE_UFS, -1, 20);
         assert_eq!(item.block_offset_bytes(), None);
