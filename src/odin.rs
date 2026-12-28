@@ -752,7 +752,9 @@ impl Odin {
 
         let pit = self.dump_pit()?;
         let entry = if let Some(selector) = partition {
-            pit.find_by_partition(selector).or_else(|| pit.find_by_filename(pit_filename)).ok_or_else(|| format!("Partition {} not found in PIT", selector))?
+            pit.find_by_partition(selector)
+                .or_else(|| pit.find_by_filename(selector))
+                .ok_or_else(|| format!("Partition or PIT filename {} not found", selector))?
         } else {
             pit.find_by_filename(pit_filename).ok_or_else(|| format!("Filename {} not found in PIT. Use --partition to specify.", pit_filename))?
         };
