@@ -1,11 +1,11 @@
 //! Odin protocol layer for Samsung download mode.
 
+use crate::firmware::{verify_tar_md5, TempPayload};
 use crate::pit::{PitData, PitEntry};
 use crate::progress::Progress;
 use crate::usb::UsbDevice;
-use md5::{Md5, Digest};
 use std::fs::File;
-use std::io::{Read, Cursor};
+use std::io::{Read, Cursor, Seek, SeekFrom};
 use std::path::PathBuf;
 
 // ─── Odin protocol ──────────────────────────────────────────────────────────
@@ -522,21 +522,16 @@ impl Odin {
 
     pub fn print_pit(&mut self) -> Result<(), String> {
         let pit = self.dump_pit()?;
-        println!("\n  {:<20} {:<15} {:>10} {:>10}", "Partition", "Filename", "Size", "Blocks");
-        println!("  {}", "-".repeat(65));
+        println!("PIT table:");
+        println!("  {:<20} {:<15} {:>14} {:>14} {:>10}", "Partition", "Filename", "Start bytes", "Size bytes", "Blocks");
+        println!("  {}", "-".repeat(80));
         for entry in &pit.entries {
+            let start = entry.block_offset_bytes().map(|value| value.to_string()).unwrap_or_else(|| "unsupported".to_string());
             let size = entry.partition_size_bytes().map(|value| value.to_string()).unwrap_or_else(|| "unsupported".to_string());
-            println!(
-                "  {:<20} {:<15} {:>10} {:>10}",
-                entry.partition,
-                entry.file_name,
-                size,
-                entry.block_count
-            );
+            println!("  {:<20} {:<15} {:>14} {:>14} {:>10}", entry.partition, entry.file_name, start, size, entry.block_count);
         }
         Ok(())
     }
-
     // ─── Device Info operations (0x69) ──────────────────────────────────────
 
     /// Dump raw device info blob from bootloader
@@ -649,6 +644,15 @@ impl Odin {
         total_bytes: u64,
         erase: bool,
     ) -> Result<(), String> {
+        let capacity = entry.partition_size_bytes().ok_or_else(|| {
+            format!("Unsupported or invalid PIT block size for device type {}", entry.device_type)
+        })?;
+        if total_bytes == 0 || total_bytes > capacity {
+            return Err(format!(
+                "Refusing to start {}: payload size {} is outside partition capacity {}",
+                entry.partition, total_bytes, capacity
+            ));
+        }
         println!("  Flashing {} -> {} ({} bytes)", entry.file_name, entry.partition, total_bytes);
 
         // Set total bytes
@@ -742,162 +746,48 @@ impl Odin {
     }
 
     pub fn flash_file(&mut self, file_path: &str, partition: Option<&str>, decompress_lz4: bool) -> Result<(), String> {
-        // Read file
-        let mut file = File::open(file_path).map_err(|e| format!("Open file: {}", e))?;
-        let metadata = file.metadata().map_err(|e| format!("Metadata: {}", e))?;
-        let file_size = metadata.len();
-        let filename = PathBuf::from(file_path)
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .to_string();
+        let filename = PathBuf::from(file_path).file_name().ok_or_else(|| "Input path has no filename".to_string())?.to_string_lossy().to_string();
+        let is_lz4 = filename.to_ascii_lowercase().ends_with(".lz4");
+        let pit_filename = if decompress_lz4 && is_lz4 { &filename[..filename.len() - 4] } else { filename.as_str() };
 
-        // Find PIT entry
         let pit = self.dump_pit()?;
-        let entry = if let Some(p) = partition {
-            pit.find_by_partition(p)
-                .or_else(|| pit.find_by_filename(p))
-                .ok_or(format!("Partition '{}' not found in PIT", p))?
+        let entry = if let Some(selector) = partition {
+            pit.find_by_partition(selector).or_else(|| pit.find_by_filename(pit_filename)).ok_or_else(|| format!("Partition {} not found in PIT", selector))?
         } else {
-            pit.find_by_filename(&filename)
-                .ok_or(format!("Filename '{}' not found in PIT. Use --partition to specify.", filename))?
+            pit.find_by_filename(pit_filename).ok_or_else(|| format!("Filename {} not found in PIT. Use --partition to specify.", pit_filename))?
         };
-
-        // Decompress lz4 if needed
-        let stream: Box<dyn Read> = if decompress_lz4 && filename.ends_with(".lz4") {
-            let mut data = Vec::new();
-            file.read_to_end(&mut data).map_err(|e| format!("Read file: {}", e))?;
-            let decompressed = lz4_flex::block::decompress(&data, file_size as usize)
-                .map_err(|e| format!("LZ4 decompress: {}", e))?;
-            Box::new(Cursor::new(decompressed))
-        } else {
-            Box::new(file)
-        };
-
-        let total = if decompress_lz4 && filename.ends_with(".lz4") {
-            // For lz4, we need to know the decompressed size
-            // Use the PIT entry's expected size
-            entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?
-        } else {
-            file_size
-        };
-
-        let mut stream = stream;
-        self.flash_partition(&mut stream, entry, total, false)
+        let capacity = entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?;
+        let mut source = File::open(file_path).map_err(|e| format!("Open file: {e}"))?;
+        let staged = TempPayload::prepare(&mut source, capacity, decompress_lz4 && is_lz4, &filename)?;
+        let mut stream = staged.open()?;
+        self.flash_partition(&mut stream, entry, staged.len(), false)
     }
 
     pub fn erase_partition(&mut self, partition: &str, size: u64) -> Result<(), String> {
         let pit = self.dump_pit()?;
-        let entry = pit.find_by_partition(partition)
-            .ok_or(format!("Partition '{}' not found in PIT", partition))?;
-
+        let entry = pit.find_by_partition(partition).ok_or_else(|| format!("Partition {} not found in PIT", partition))?;
         println!("  Erasing {} ({} bytes)", entry.partition, size);
-
         let stream = Cursor::new(vec![]);
         let mut stream = Box::new(stream) as Box<dyn Read>;
         self.flash_partition(&mut stream, entry, size, true)
     }
 
     pub fn flash_tar(&mut self, tar_path: &str, decompress_lz4: bool) -> Result<(), String> {
-        let file = File::open(tar_path).map_err(|e| format!("Open tar: {}", e))?;
-        let mut archive = tar::Archive::new(file);
-        let mut entries = Vec::new();
-
-        for entry in archive.entries().map_err(|e| format!("Tar entries: {}", e))? {
-            let mut entry = entry.map_err(|e| format!("Tar entry: {}", e))?;
-            let name = entry.path()
-                .map_err(|e| format!("Tar path: {}", e))?
-                .to_string_lossy()
-                .to_string();
-            // Only top-level files
-            if name.contains('/') {
-                continue;
-            }
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).map_err(|e| format!("Read tar entry: {}", e))?;
-            entries.push((name, data));
-        }
-
+        let file = File::open(tar_path).map_err(|e| format!("Open tar: {e}"))?;
         let pit = self.dump_pit()?;
-
-        for (name, data) in &entries {
-            let entry = pit.find_by_filename(name)
-                .ok_or(format!("Filename '{}' not found in PIT", name))?;
-
-            // Decompress lz4 if needed
-            let (stream_data, total) = if decompress_lz4 && name.ends_with(".lz4") {
-                let decompressed = lz4_flex::block::decompress(data, data.len())
-                    .map_err(|e| format!("LZ4 decompress {}: {}", name, e))?;
-                (decompressed, entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?)
-            } else {
-                (data.clone(), data.len() as u64)
-            };
-
-            let mut stream = Box::new(Cursor::new(stream_data)) as Box<dyn Read>;
-            self.flash_partition(&mut stream, entry, total, false)?;
-        }
-
-        Ok(())
+        let prepared = prepare_tar_payloads(file, &pit, decompress_lz4)?;
+        flash_prepared_payloads(self, &pit, prepared)
     }
 
     pub fn flash_tar_md5(&mut self, tar_md5_path: &str, decompress_lz4: bool) -> Result<(), String> {
-        let data = std::fs::read(tar_md5_path).map_err(|e| format!("Read tar.md5: {}", e))?;
-
-        // Verify MD5: last 16 bytes are the hash
-        if data.len() < 16 {
-            return Err("tar.md5 too small".to_string());
-        }
-        let expected_md5 = &data[data.len() - 16..];
-        let tar_data = &data[..data.len() - 16];
-        let mut hasher = Md5::new();
-        hasher.input(tar_data);
-        let actual_md5 = hasher.result();
-
-        if actual_md5.as_ref() != expected_md5 {
-            println!("  MD5 mismatch: expected {:02x?}, got {:02x?}", expected_md5, actual_md5);
-        } else {
-            println!("  MD5 verified");
-        }
-
-        // Parse tar
-        let mut archive = tar::Archive::new(Cursor::new(tar_data));
-        let mut entries = Vec::new();
-
-        for entry in archive.entries().map_err(|e| format!("Tar entries: {}", e))? {
-            let mut entry = entry.map_err(|e| format!("Tar entry: {}", e))?;
-            let name = entry.path()
-                .map_err(|e| format!("Tar path: {}", e))?
-                .to_string_lossy()
-                .to_string();
-            if name.contains('/') {
-                continue;
-            }
-            let mut data = Vec::new();
-            entry.read_to_end(&mut data).map_err(|e| format!("Read tar entry: {}", e))?;
-            entries.push((name, data));
-        }
-
+        let mut package = File::open(tar_md5_path).map_err(|e| format!("Open tar.md5: {e}"))?;
+        let tar_len = verify_tar_md5(&mut package)?;
+        package.seek(SeekFrom::Start(0)).map_err(|e| format!("Rewind tar.md5: {e}"))?;
+        let tar_reader = package.take(tar_len);
         let pit = self.dump_pit()?;
-
-        for (name, data) in &entries {
-            let entry = pit.find_by_filename(name)
-                .ok_or(format!("Filename '{}' not found in PIT", name))?;
-
-            let (stream_data, total) = if decompress_lz4 && name.ends_with(".lz4") {
-                let decompressed = lz4_flex::block::decompress(data, data.len())
-                    .map_err(|e| format!("LZ4 decompress {}: {}", name, e))?;
-                (decompressed, entry.partition_size_bytes().ok_or_else(|| format!("Unsupported or invalid PIT block size for device type {}", entry.device_type))?)
-            } else {
-                (data.clone(), data.len() as u64)
-            };
-
-            let mut stream = Box::new(Cursor::new(stream_data)) as Box<dyn Read>;
-            self.flash_partition(&mut stream, entry, total, false)?;
-        }
-
-        Ok(())
+        let prepared = prepare_tar_payloads(tar_reader, &pit, decompress_lz4)?;
+        flash_prepared_payloads(self, &pit, prepared)
     }
-
     // ─── Raw I/O ────────────────────────────────────────────────────────────
 
     pub fn raw_write(&mut self, data: &[u8]) -> Result<(), String> {
