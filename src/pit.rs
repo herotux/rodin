@@ -173,6 +173,26 @@ mod tests {
     }
 
     #[test]
+    fn a55_ufs_partition_sizes_match_real_pit_block_counts() {
+        let cases = [
+            ("BOOT_A", 16_384, 67_108_864),
+            ("INIT_BOOT_A", 4_096, 16_777_216),
+            ("VENDOR_BOOT_A", 16_384, 67_108_864),
+            ("SUPER", 3_276_800, 13_421_772_800),
+            ("PRISM_A", 204_800, 838_860_800),
+        ];
+
+        for (name, blocks, expected_bytes) in cases {
+            let item = entry(DEVICE_TYPE_UFS, 0, blocks);
+            assert_eq!(
+                item.partition_size_bytes(),
+                Some(expected_bytes),
+                "incorrect UFS capacity for {name}"
+            );
+        }
+    }
+
+    #[test]
     fn unsupported_device_types_do_not_guess_block_size() {
         for device_type in [0, 1, 3, 99] {
             let item = entry(device_type, 10, 20);
