@@ -76,14 +76,26 @@ impl Drop for TempPayload {
 }
 
 fn create_temp_file() -> Result<(PathBuf, File), String> {
-    let dir = std::env::temp_dir();
+    // /tmp is often tmpfs on small Linux devices. Prefer the current working
+    // directory (normally the disk-backed project directory) unless overridden.
+    let dir = std::env::var_os("RODIN_TEMP_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(std::env::temp_dir);
     for _ in 0..100 {
         let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(
             "rodin-preflight-{}-{id}.tmp",
             std::process::id()
         ));
-        match OpenOptions::new().write(true).read(true).create_new(true).open(&path) {
+        let mut options = OpenOptions::new();
+        options.write(true).read(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(format!("Create temporary preflight file: {error}")),
