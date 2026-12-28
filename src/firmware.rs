@@ -33,8 +33,16 @@ impl TempPayload {
 
         match result {
             Ok(len) if len > 0 => {
-                output.flush().map_err(|e| format!("Flush staged {label}: {e}"))?;
-                output.sync_all().map_err(|e| format!("Sync staged {label}: {e}"))?;
+                if let Err(error) = output.flush() {
+                    drop(output);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("Flush staged {label}: {error}"));
+                }
+                if let Err(error) = output.sync_all() {
+                    drop(output);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("Sync staged {label}: {error}"));
+                }
                 drop(output);
                 Ok(Self { path, len })
             }
@@ -318,6 +326,24 @@ mod tests {
         let mut package = b"tar-data\0".to_vec();
         package.extend_from_slice(&[0xff; 32]);
         assert!(verify_tar_md5(&mut Cursor::new(package)).is_err());
+    }
+
+    #[test]
+    fn decodes_a_real_lz4_frame_with_advertised_content_size() {
+        use lz4_flex::frame::{BlockMode, FrameEncoder, FrameInfo};
+        let original = b"Rodin frame preflight test data";
+        let info = FrameInfo::new()
+            .content_size(Some(original.len() as u64))
+            .block_mode(BlockMode::Independent);
+        let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+        encoder.write_all(original).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut source = Cursor::new(compressed);
+        let staged = TempPayload::prepare(&mut source, 1024, true, "lz4 test").unwrap();
+        let mut decoded = Vec::new();
+        staged.open().unwrap().read_to_end(&mut decoded).unwrap();
+        assert_eq!(decoded, original);
     }
 
     #[test]
