@@ -12,6 +12,7 @@ const LZ4_FRAME_HEADER_LEN: usize = 15;
 
 /// A validated payload staged on disk so large firmware images are never held
 /// in memory and every archive member can be checked before the first write.
+#[derive(Debug)]
 pub struct TempPayload {
     path: PathBuf,
     len: u64,
