@@ -818,6 +818,84 @@ impl Odin {
     }
 }
 
+/// Resolve and stage every top-level firmware file in an archive. This is
+/// completed before flash_prepared_payloads sends any write command.
+fn prepare_tar_payloads<R: Read>(
+    reader: R,
+    pit: &PitData,
+    decompress_lz4: bool,
+) -> Result<Vec<(usize, TempPayload)>, String> {
+    let mut archive = tar::Archive::new(reader);
+    let mut prepared = Vec::new();
+    let mut selected = std::collections::HashSet::new();
+
+    for item in archive.entries().map_err(|e| format!("Tar entries: {e}"))? {
+        let mut item = item.map_err(|e| format!("Tar entry: {e}"))?;
+        let path = item
+            .path()
+            .map_err(|e| format!("Tar path: {e}"))?
+            .to_string_lossy()
+            .to_string();
+
+        // Odin firmware packages use top-level image files. Ignore nested
+        // metadata and directories; symlinks and other special files are never followed.
+        if path.contains('/') || !item.header().entry_type().is_file() {
+            continue;
+        }
+
+        let is_lz4 = path.to_ascii_lowercase().ends_with(".lz4");
+        let pit_filename = if decompress_lz4 && is_lz4 {
+            &path[..path.len() - 4]
+        } else {
+            path.as_str()
+        };
+        let entry_index = pit
+            .entries
+            .iter()
+            .position(|entry| entry.file_name.eq_ignore_ascii_case(pit_filename))
+            .ok_or_else(|| format!("Archive file {} does not match a PIT filename", path))?;
+        if !selected.insert(entry_index) {
+            return Err(format!(
+                "Archive contains more than one payload for PIT partition {}",
+                pit.entries[entry_index].partition
+            ));
+        }
+
+        let pit_entry = &pit.entries[entry_index];
+        let capacity = pit_entry.partition_size_bytes().ok_or_else(|| {
+            format!(
+                "Unsupported or invalid PIT block size for device type {} ({})",
+                pit_entry.device_type, pit_entry.partition
+            )
+        })?;
+        let payload = TempPayload::prepare(
+            &mut item,
+            capacity,
+            decompress_lz4 && is_lz4,
+            &path,
+        )?;
+        prepared.push((entry_index, payload));
+    }
+
+    if prepared.is_empty() {
+        return Err("Archive contains no flashable top-level firmware files".to_string());
+    }
+    Ok(prepared)
+}
+
+fn flash_prepared_payloads(
+    odin: &mut Odin,
+    pit: &PitData,
+    prepared: Vec<(usize, TempPayload)>,
+) -> Result<(), String> {
+    for (entry_index, payload) in prepared {
+        let entry = &pit.entries[entry_index];
+        let mut stream = payload.open()?;
+        odin.flash_partition(&mut stream, entry, payload.len(), false)?;
+    }
+    Ok(())
+}
+
 impl Drop for Odin {
     fn drop(&mut self) {
         // Always send EndSession + RebootToOdin to properly close the session
