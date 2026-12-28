@@ -328,7 +328,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Seek;
 
     #[test]
     fn validates_supported_odin_lz4_header() {
@@ -395,6 +394,25 @@ mod tests {
         let mut decoded = Vec::new();
         staged.open().unwrap().read_to_end(&mut decoded).unwrap();
         assert_eq!(decoded, original);
+    }
+
+    #[test]
+    fn rejects_lz4_frame_truncated_before_end_marker() {
+        use lz4_flex::frame::{BlockMode, FrameEncoder, FrameInfo};
+        let original = b"truncated frame test";
+        let info = FrameInfo::new()
+            .content_size(Some(original.len() as u64))
+            .block_mode(BlockMode::Independent);
+        let mut encoder = FrameEncoder::with_frame_info(info, Vec::new());
+        encoder.write_all(original).unwrap();
+        let mut compressed = encoder.finish().unwrap();
+        let trailer_len = if compressed[4] & 0x04 != 0 { 8 } else { 4 };
+        compressed.truncate(compressed.len() - trailer_len);
+
+        let mut source = Cursor::new(compressed);
+        let error = TempPayload::prepare(&mut source, 1024, true, "truncated test")
+            .unwrap_err();
+        assert!(error.contains("end marker"));
     }
 
     #[test]
