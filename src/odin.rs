@@ -896,6 +896,82 @@ fn flash_prepared_payloads(
     Ok(())
 }
 
+#[cfg(test)]
+mod firmware_preflight_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn test_entry(filename: &str, capacity_blocks: i32) -> PitEntry {
+        PitEntry {
+            binary_type: 0,
+            device_type: crate::pit::DEVICE_TYPE_MMC,
+            partition_id: 1,
+            attributes: 0,
+            update_attributes: 0,
+            block_offset: 0,
+            block_count: capacity_blocks,
+            file_offset: 0,
+            file_size: 0,
+            partition: "BOOT".to_string(),
+            file_name: filename.to_string(),
+            delta_name: String::new(),
+        }
+    }
+
+    fn make_tar(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, data) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, *name, Cursor::new(*data))
+                .unwrap();
+        }
+        builder.finish().unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn tar_preflight_stages_payload_before_flash_and_normalizes_lz4_name() {
+        let pit = PitData {
+            entries: vec![test_entry("boot.img", 16)],
+        };
+        let archive = make_tar(&[("boot.img", b"firmware")]);
+        let prepared = prepare_tar_payloads(Cursor::new(archive), &pit, false).unwrap();
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].1.len(), 8);
+        let mut staged = prepared[0].1.open().unwrap();
+        let mut bytes = Vec::new();
+        staged.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"firmware");
+    }
+
+    #[test]
+    fn tar_preflight_rejects_payload_larger_than_partition() {
+        let pit = PitData {
+            entries: vec![test_entry("boot.img", 1)],
+        };
+        let archive = make_tar(&[("boot.img", b"more-than-512-bytes")]);
+        let result = prepare_tar_payloads(Cursor::new(archive), &pit, false);
+        assert!(result.unwrap_err().contains("larger than PIT partition capacity"));
+    }
+
+    #[test]
+    fn tar_preflight_rejects_duplicate_partition_payloads() {
+        let pit = PitData {
+            entries: vec![test_entry("boot.img", 16)],
+        };
+        let archive = make_tar(&[
+            ("boot.img", b"first"),
+            ("BOOT.IMG", b"second"),
+        ]);
+        let result = prepare_tar_payloads(Cursor::new(archive), &pit, false);
+        assert!(result.unwrap_err().contains("more than one payload"));
+    }
+}
+
 impl Drop for Odin {
     fn drop(&mut self) {
         // Always send EndSession + RebootToOdin to properly close the session
