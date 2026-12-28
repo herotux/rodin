@@ -904,7 +904,7 @@ fn flash_prepared_payloads(
 #[cfg(test)]
 mod firmware_preflight_tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, Write};
 
     fn test_entry(filename: &str, capacity_blocks: i32) -> PitEntry {
         PitEntry {
