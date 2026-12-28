@@ -982,7 +982,8 @@ mod firmware_preflight_tests {
         let pit = PitData {
             entries: vec![test_entry("boot.img", 1)],
         };
-        let archive = make_tar(&[("boot.img", b"more-than-512-bytes")]);
+        let oversized = vec![b'x'; 513];
+        let archive = make_tar(&[("boot.img", &oversized)]);
         let result = prepare_tar_payloads(Cursor::new(archive), &pit, false);
         assert!(result.unwrap_err().contains("larger than PIT partition capacity"));
     }
