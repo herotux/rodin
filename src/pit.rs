@@ -1,6 +1,12 @@
 //! PIT (Partition Information Table) parsing.
 
-use std::io::{Read, Cursor};
+use std::io::{Cursor, Read};
+
+/// Samsung PIT device types whose block size is defined by the format.
+pub const DEVICE_TYPE_MMC: i32 = 2;
+pub const DEVICE_TYPE_UFS: i32 = 8;
+pub const MMC_BLOCK_SIZE_BYTES: u64 = 512;
+pub const UFS_BLOCK_SIZE_BYTES: u64 = 4096;
 
 // ─── PIT parsing ────────────────────────────────────────────────────────────
 
@@ -13,7 +19,9 @@ pub struct PitEntry {
     pub attributes: i32,
     #[allow(dead_code)]
     pub update_attributes: i32,
-    pub block_size: i32,
+    /// Starting block address from the PIT entry.
+    pub block_offset: i32,
+    /// Number of blocks occupied by the partition.
     pub block_count: i32,
     #[allow(dead_code)]
     pub file_offset: i32,
@@ -23,6 +31,32 @@ pub struct PitEntry {
     pub file_name: String,
     #[allow(dead_code)]
     pub delta_name: String,
+}
+
+impl PitEntry {
+    /// Returns the byte size of a block for supported storage device types.
+    ///
+    /// Unknown, OneNAND, File, and aggregate device types deliberately return
+    /// None: their block size must not be guessed.
+    pub fn block_size_bytes(&self) -> Option<u64> {
+        match self.device_type {
+            DEVICE_TYPE_MMC => Some(MMC_BLOCK_SIZE_BYTES),
+            DEVICE_TYPE_UFS => Some(UFS_BLOCK_SIZE_BYTES),
+            _ => None,
+        }
+    }
+
+    /// Returns partition capacity in bytes when the device type is supported.
+    pub fn partition_size_bytes(&self) -> Option<u64> {
+        let blocks = u64::try_from(self.block_count).ok()?;
+        blocks.checked_mul(self.block_size_bytes()?)
+    }
+
+    /// Returns the partition start offset in bytes when supported.
+    pub fn block_offset_bytes(&self) -> Option<u64> {
+        let offset = u64::try_from(self.block_offset).ok()?;
+        offset.checked_mul(self.block_size_bytes()?)
+    }
 }
 
 #[derive(Debug)]
@@ -37,7 +71,8 @@ impl PitData {
         if magic != 0x12349876 {
             return Err(format!("PIT magic mismatch: 0x{:08X}", magic));
         }
-        let num_entries = read_le32(&mut cursor)? as usize;
+        let num_entries = usize::try_from(read_le32(&mut cursor)?)
+            .map_err(|_| "Invalid negative PIT entry count".to_string())?;
         // Extra header fields (matches Thor)
         let _unknown = read_ascii_string(&mut cursor, 8)?;
         let _project = read_ascii_string(&mut cursor, 8)?;
@@ -50,7 +85,7 @@ impl PitData {
                 partition_id: read_le32(&mut cursor)?,
                 attributes: read_le32(&mut cursor)?,
                 update_attributes: read_le32(&mut cursor)?,
-                block_size: read_le32(&mut cursor)?,
+                block_offset: read_le32(&mut cursor)?,
                 block_count: read_le32(&mut cursor)?,
                 file_offset: read_le32(&mut cursor)?,
                 file_size: read_le32(&mut cursor)?,
@@ -87,4 +122,60 @@ pub fn read_ascii_string(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<Strin
     cursor.read_exact(&mut buf).map_err(|e| format!("Read: {}", e))?;
     let end = buf.iter().position(|&b| b == 0).unwrap_or(len);
     Ok(String::from_utf8_lossy(&buf[..end]).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(device_type: i32, block_offset: i32, block_count: i32) -> PitEntry {
+        PitEntry {
+            binary_type: 0,
+            device_type,
+            partition_id: 0,
+            attributes: 0,
+            update_attributes: 0,
+            block_offset,
+            block_count,
+            file_offset: 0,
+            file_size: 0,
+            partition: "TEST".to_string(),
+            file_name: "test.img".to_string(),
+            delta_name: String::new(),
+        }
+    }
+
+    #[test]
+    fn computes_mmc_capacity_and_offset_using_512_byte_blocks() {
+        let item = entry(DEVICE_TYPE_MMC, 10, 20);
+        assert_eq!(item.block_size_bytes(), Some(512));
+        assert_eq!(item.partition_size_bytes(), Some(10_240));
+        assert_eq!(item.block_offset_bytes(), Some(5_120));
+    }
+
+    #[test]
+    fn computes_ufs_capacity_and_offset_using_4096_byte_blocks() {
+        let item = entry(DEVICE_TYPE_UFS, 62_744, 16_384);
+        assert_eq!(item.block_size_bytes(), Some(4096));
+        assert_eq!(item.partition_size_bytes(), Some(67_108_864));
+        assert_eq!(item.block_offset_bytes(), Some(256_999_424));
+    }
+
+    #[test]
+    fn unsupported_device_types_do_not_guess_block_size() {
+        for device_type in [0, 1, 3, 99] {
+            let item = entry(device_type, 10, 20);
+            assert_eq!(item.block_size_bytes(), None);
+            assert_eq!(item.partition_size_bytes(), None);
+            assert_eq!(item.block_offset_bytes(), None);
+        }
+    }
+
+    #[test]
+    fn negative_pit_sizes_are_rejected() {
+        let item = entry(DEVICE_TYPE_UFS, -1, 20);
+        assert_eq!(item.block_offset_bytes(), None);
+        let item = entry(DEVICE_TYPE_UFS, 1, -20);
+        assert_eq!(item.partition_size_bytes(), None);
+    }
 }
