@@ -73,6 +73,14 @@ impl PitData {
         }
         let num_entries = usize::try_from(read_le32(&mut cursor)?)
             .map_err(|_| "Invalid negative PIT entry count".to_string())?;
+        const PIT_ENTRY_BYTES: usize = 132;
+        let remaining = buf.len().saturating_sub(cursor.position() as usize);
+        if num_entries > remaining / PIT_ENTRY_BYTES {
+            return Err(format!(
+                "PIT entry count {} exceeds available data ({} bytes)",
+                num_entries, remaining
+            ));
+        }
         // Extra header fields (matches Thor)
         let _unknown = read_ascii_string(&mut cursor, 8)?;
         let _project = read_ascii_string(&mut cursor, 8)?;
@@ -99,13 +107,15 @@ impl PitData {
     }
 
     pub fn find_by_filename(&self, filename: &str) -> Option<&PitEntry> {
-        self.entries.iter().find(|e| e.file_name == filename)
+        self.entries
+            .iter()
+            .find(|entry| entry.file_name.eq_ignore_ascii_case(filename))
     }
 
     pub fn find_by_partition(&self, partition: &str) -> Option<&PitEntry> {
         self.entries
             .iter()
-            .find(|e| e.partition == partition || e.partition == partition.to_lowercase())
+            .find(|entry| entry.partition.eq_ignore_ascii_case(partition))
     }
 }
 
