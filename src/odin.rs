@@ -837,17 +837,22 @@ fn prepare_tar_payloads<R: Read>(
             .to_string_lossy()
             .to_string();
 
-        // Odin firmware packages use top-level image files. Ignore nested
-        // metadata and directories; symlinks and other special files are never followed.
-        if path.contains('/') || !item.header().entry_type().is_file() {
+        // Firmware packages may prefix image paths with ./ or directories.
+        // Match only the basename; never extract archive paths to the filesystem.
+        if !item.header().entry_type().is_file() {
             continue;
         }
+        let filename = PathBuf::from(&path)
+            .file_name()
+            .ok_or_else(|| format!("Archive entry has no filename: {}", path))?
+            .to_string_lossy()
+            .to_string();
 
-        let is_lz4 = path.to_ascii_lowercase().ends_with(".lz4");
+        let is_lz4 = filename.to_ascii_lowercase().ends_with(".lz4");
         let pit_filename = if decompress_lz4 && is_lz4 {
-            &path[..path.len() - 4]
+            &filename[..filename.len() - 4]
         } else {
-            path.as_str()
+            filename.as_str()
         };
         let entry_index = pit
             .entries
@@ -872,7 +877,7 @@ fn prepare_tar_payloads<R: Read>(
             &mut item,
             capacity,
             decompress_lz4 && is_lz4,
-            &path,
+            &filename,
         )?;
         prepared.push((entry_index, payload));
     }
