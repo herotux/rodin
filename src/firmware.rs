@@ -273,16 +273,21 @@ pub fn verify_tar_md5<R: Read + Seek>(reader: &mut R) -> Result<u64, String> {
         .rposition(|byte| *byte == 0)
         .ok_or_else(|| "tar.md5 footer is missing its NUL separator".to_string())?;
     let footer = &tail[separator + 1..];
-    if footer.len() < 32 || !footer[..32].iter().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("tar.md5 footer must begin with 32 ASCII hexadecimal characters".to_string());
-    }
     if !footer.is_ascii() {
         return Err("tar.md5 footer contains non-ASCII bytes".to_string());
+    }
+    let footer_text = String::from_utf8_lossy(footer);
+    let footer_line = footer_text.lines().last().unwrap_or_default();
+    let checksum_text = footer_line.as_bytes();
+    if checksum_text.len() < 32
+        || !checksum_text[..32].iter().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("tar.md5 final footer line must begin with 32 ASCII hexadecimal characters".to_string());
     }
 
     let mut expected = [0u8; 16];
     for index in 0..16 {
-        let pair = std::str::from_utf8(&footer[index * 2..index * 2 + 2])
+        let pair = std::str::from_utf8(&checksum_text[index * 2..index * 2 + 2])
             .map_err(|_| "invalid non-ASCII MD5 footer".to_string())?;
         expected[index] = u8::from_str_radix(pair, 16)
             .map_err(|_| "invalid hexadecimal MD5 footer".to_string())?;
@@ -381,6 +386,22 @@ mod tests {
         package[0] ^= 1;
         let mut reader = Cursor::new(package);
         assert!(verify_tar_md5(&mut reader).unwrap_err().contains("checksum mismatch"));
+    }
+
+    #[test]
+    fn verifies_last_md5_footer_line_with_trailing_newline() {
+        let tar_bytes = vec![b't'; 700];
+        let mut hasher = Md5::new();
+        hasher.input(&tar_bytes);
+        let digest = hasher.result();
+        let mut package = tar_bytes.clone();
+        package.push(0);
+        package.extend_from_slice(b"Samsung package footer metadata\n");
+        package.extend_from_slice(hex_lower(digest.as_slice()).as_bytes());
+        package.push(b'\n');
+
+        let mut reader = Cursor::new(package);
+        assert_eq!(verify_tar_md5(&mut reader).unwrap(), tar_bytes.len() as u64);
     }
 
     #[test]
