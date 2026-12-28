@@ -27,6 +27,29 @@ cargo build --release
 
 The binary is at `target/release/rodin`.
 
+## Firmware preflight and temporary storage
+
+Before sending any firmware write command, rodin validates the selected PIT entry,
+checks the payload against the partition capacity, and stages the payload to a
+temporary file. TAR and TAR.MD5 archives are fully scanned and all selected
+payloads are staged before the first partition write. TAR.MD5 checksum failures,
+unsupported PIT storage types, oversized payloads, malformed LZ4 frames, and
+incomplete payloads stop the operation.
+
+LZ4 firmware is decoded as a standard LZ4 frame (not an LZ4 block) using
+streaming I/O. Large images are not accumulated in memory. Temporary files are
+created in the current working directory by default to avoid filling a RAM-backed
+`/tmp` on small Linux devices. Set `RODIN_TEMP_DIR` to choose another
+disk-backed staging directory:
+
+```bash
+RODIN_TEMP_DIR=/path/to/disk-backed-space ./target/release/rodin flash-tar firmware.tar
+```
+
+Ensure the staging filesystem has enough free space for the expanded payloads
+that will be preflighted. Staged files are removed automatically when the
+operation exits normally.
+
 ## Prerequisites
 
 - Rust toolchain (`rustc`, `cargo`)
